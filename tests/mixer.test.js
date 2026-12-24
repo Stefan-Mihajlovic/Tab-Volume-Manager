@@ -106,3 +106,11 @@ test('discarded tabs save settings without waking or injecting into the page', a
   assert.equal(harness.session['tvmTabSettings:7'].settings.volume, 230);
   assert.equal(harness.session['tvmTabSettings:7'].settings.eqBands[3], 5);
 });
+
+test('incomplete settings default to unity gain while explicit mute survives', async () => {
+  for (const [volume, expected] of [[undefined, 100], [null, 100], ['', 100], ['bad', 100], [0, 0], ['0', 0], ['75', 75]]) {
+    const harness = mixerHarness();
+    await harness.send({ volume });
+    assert.equal(harness.pageUpdates[0].args[0].volume, expected);
+  }
+});

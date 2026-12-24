@@ -7,7 +7,13 @@
   </picture>
 </h1>
 
-Tab Volume Manager is a browser audio workspace for controlling and enhancing the sound of every tab. It combines per-site volume control, quick effects, a visual equalizer, saved presets, and an optional Pro audio suite. Version 1.6 adds a global power toggle, a redesigned Multi-tab Mixer, and tab-specific effects and EQ that can be prepared before playback.
+Tab Volume Manager is a browser audio workspace for controlling and enhancing the sound of every tab. It combines per-site volume control, quick effects, a visual equalizer, saved presets, and an optional Pro audio suite. Version 1.7.0 fixes a playback issue that could silence audio on some websites. Reload tabs that were open during the update.
+
+## What's new in 1.7.0
+
+- **Volume badge** shows the configured tab volume on the pinned extension icon. It clears at 100% or when processing is off. For levels of 1000% and above, hover over the icon to see the percentage with its unit.
+- **Compact mode** keeps the site name, volume, mute and reset controls in a smaller popup. Choose Full mode at the bottom of the popup to return to your previous panel.
+- **What's new** opens once after upgrading. Reopen it from the Volume panel in full mode.
 
 ## Free
 

@@ -63,10 +63,14 @@ const http = require('node:http');
       input.value = String(mixerSliderPosition(240)); input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 2.4);
+    const firstId = await worker.evaluate(async () => (await chrome.tabs.query({})).find(tab => tab.url.endsWith('/first')).id);
+    const badge = () => worker.evaluate(tabId => chrome.action.getBadgeText({tabId}), firstId);
+    assert.equal(await badge(), '240%');
     assert.equal(await second.evaluate(() => window.__zazVolumeManager.gain), 1, 'Preparing one tab must not change another tab');
     assert.equal(await first.evaluate(() => window.testContext), undefined, 'Preparation must not start playback');
     await row.locator('.mixerMuteButton').click();
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 0);
+    assert.equal(await badge(), '0%');
     await row.locator('.mixerMuteButton').click();
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 2.4);
     await first.locator('#play').click();
@@ -83,6 +87,7 @@ const http = require('node:http');
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 1.75);
     await row.locator('.mixerResetButton').click();
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 1);
+    assert.equal(await badge(), '');
     await row.locator('.mixerInlineSlider').focus();
     await row.locator('.mixerInlineSlider').press('ArrowRight');
     await first.waitForFunction(() => window.__zazVolumeManager.gain === 1.01);
@@ -192,6 +197,14 @@ const http = require('node:http');
     const restoredRows = reopened.locator('.mixerTabRow');
     assert.equal(await restoredRows.filter({ hasText: 'First quiet tab' }).locator('.mixerNumberField input').inputValue(), '240');
     assert.equal(await restoredRows.filter({ hasText: 'Second quiet tab' }).locator('.mixerNumberField input').inputValue(), '130');
+    const secondId = await worker.evaluate(async () => (await chrome.tabs.query({})).find(tab => tab.url.endsWith('/second')).id);
+    for (const enabled of [false, true]) {
+      await worker.evaluate(tvmEnabled => chrome.storage.local.set({ tvmEnabled }), enabled);
+      await reopened.waitForFunction(async ({firstId, secondId, enabled}) =>
+        await chrome.action.getBadgeText({tabId: firstId}) === (enabled ? '240%' : '') &&
+        await chrome.action.getBadgeText({tabId: secondId}) === (enabled ? '130%' : ''),
+        {firstId, secondId, enabled}, { timeout: 5000 });
+    }
     assert.deepEqual(errors, []);
     console.log('Mixer controls, targeted presets, offscreen startup, per-tab reload persistence, popup reopening and future playback passed.');
   } finally {

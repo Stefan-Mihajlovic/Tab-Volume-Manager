@@ -1,9 +1,9 @@
 const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_Q_VALUES = [0.8, 1, 1, 1, 1, 1.1, 1.1, 1.2, 1, 0.8];
 const sessions = new Map();
-const METER_INTERVAL_MS = 50;
+const meterChannel = new BroadcastChannel("tvm-eq-meter");
 const METER_FLOOR_DB = -72;
-const METER_CEILING_DB = -14;
+const METER_CEILING_DB = 0;
 const BASS_EFFECT_MULTIPLIER = 1.5;
 let powerEnabled = false;
 let powerRevision = 0;
@@ -86,12 +86,10 @@ function applySettings(session, settings = {}) {
     0.015
   );
   session.effectVoice.gain.setTargetAtTime(mode === "voice" ? amount : 0, now, 0.015);
-  session.visualBandDb = [];
   session.filters.forEach((filter, index) => {
     const manual = Math.max(-15, Math.min(15, Number(bands[index]) || 0));
     const totalGainDb = manual + curve[index];
     filter.gain.setTargetAtTime(totalGainDb, now, 0.015);
-    session.visualBandDb[index] = totalGainDb;
   });
 
   const dialogueAmount = dialogue.enabled ? dialogue.strength / 100 : 0;
@@ -167,11 +165,6 @@ async function createSession(tabId, streamId, settings) {
   dialoguePresence.frequency.value = 2600;
   dialoguePresence.Q.value = 1.05;
 
-  analyser.fftSize = 4096;
-  analyser.smoothingTimeConstant = 0.42;
-  analyser.minDecibels = -100;
-  analyser.maxDecibels = -10;
-
   source.connect(analyser);
 
   effectBass.connect(effectVoice);
@@ -196,11 +189,7 @@ async function createSession(tabId, streamId, settings) {
     context,
     stream,
     analyser,
-    frequencyData: new Uint8Array(analyser.frequencyBinCount),
-    floatFrequencyData: new Float32Array(analyser.frequencyBinCount),
-    previousFrequencyData: new Uint8Array(analyser.frequencyBinCount),
-    displayedLevels: EQ_FREQUENCIES.map(() => 0),
-    staleSpectrumFrames: 0,
+    meter: null,
     effectBass,
     effectVoice,
     filters,
@@ -213,115 +202,97 @@ async function createSession(tabId, streamId, settings) {
     gain,
     limiter,
     stereo,
-    visualBandDb: EQ_FREQUENCIES.map(() => 0),
-    meterTimer: null,
+    maintenanceTimer: null,
     lastSettings: null,
   };
   sessions.set(tabId, session);
   applySettings(session, settings);
   routePower(session);
-  startMeter(tabId, session);
+  session.maintenanceTimer = setInterval(() => {
+    if (session.meter && performance.now() - session.meter.lastRead > 1000) {
+      session.limiter.disconnect(session.meter.splitter);
+      session.meter = null;
+    }
+    const expiry = Number(session.lastSettings?.proValidUntil);
+    if (expiry > 0 && expiry <= Date.now() / 1000) {
+      applySettings(session, { ...session.lastSettings, pro: null, proValidUntil: 0 });
+    }
+  }, 250);
 
   stream.getAudioTracks()[0]?.addEventListener("ended", () => {
     if (sessions.get(tabId) === session) sessions.delete(tabId);
-    clearInterval(session.meterTimer);
+    clearInterval(session.maintenanceTimer);
     context.close().catch(() => {});
   });
 }
 
-function readBandLevels(session) {
-  session.analyser.getByteFrequencyData(session.frequencyData);
-  session.analyser.getFloatFrequencyData(session.floatFrequencyData);
-  const nyquist = session.context.sampleRate / 2;
-  const binHz = nyquist / session.frequencyData.length;
-  let spectrumChange = 0;
-  let spectrumPeak = 0;
+// A parallel tap after the limiter measures the real output, including EQ,
+// gain and stereo processing. Never mix channels before measuring power.
+function createMeter(context, output) {
+  const splitter = context.createChannelSplitter(2);
+  output.connect(splitter);
+  const channels = [0, 1].map(channel => {
+    // Longer windows resolve the bass octaves, short ones follow transients.
+    return [4096, 1024].map(size => {
+      const analyser = context.createAnalyser();
+      analyser.fftSize = context.sampleRate > 64000 ? size * 2 : size;
+      analyser.smoothingTimeConstant = 0;
+      splitter.connect(analyser, channel);
+      return { analyser, data: new Float32Array(analyser.frequencyBinCount) };
+    });
+  });
+  const bands = EQ_FREQUENCIES.map((center, i) => {
+    const windowIndex = center < 500 ? 0 : 1;
+    const { analyser, data } = channels[0][windowIndex];
+    const binHz = context.sampleRate / analyser.fftSize;
+    const low = Math.sqrt(center * (EQ_FREQUENCIES[i - 1] ?? center / 2));
+    const high = Math.sqrt(center * (EQ_FREQUENCIES[i + 1] ?? center * 2));
+    return {
+      windowIndex,
+      start: Math.max(1, Math.ceil(low / binHz)),
+      end: Math.min(data.length, Math.ceil(high / binHz)),
+    };
+  });
+  return { splitter, channels, bands };
+}
 
-  for (let bin = 1; bin < session.frequencyData.length; bin += 16) {
-    const value = session.frequencyData[bin];
-    spectrumChange += Math.abs(value - session.previousFrequencyData[bin]);
-    spectrumPeak = Math.max(spectrumPeak, value);
+function readBandLevels(meter) {
+  for (const channel of meter.channels) {
+    for (const { analyser, data } of channel) analyser.getFloatFrequencyData(data);
   }
-
-  session.previousFrequencyData.set(session.frequencyData);
-  session.staleSpectrumFrames = spectrumChange < 24
-    ? session.staleSpectrumFrames + 1
-    : 0;
-
-  const spectrumInactive = spectrumPeak < 3 || session.staleSpectrumFrames >= 5;
-
-  const targetLevels = EQ_FREQUENCIES.map((center, index) => {
-    const lowerCenter = EQ_FREQUENCIES[index - 1] || center / 2;
-    const upperCenter = EQ_FREQUENCIES[index + 1] || Math.min(nyquist, center * 2);
-    const lowHz = Math.sqrt(lowerCenter * center);
-    const highHz = Math.sqrt(center * upperCenter);
-    const startBin = Math.max(1, Math.floor(lowHz / binHz));
-    const endBin = Math.min(session.frequencyData.length - 1, Math.ceil(highHz / binHz));
-    let powerSum = 0;
-    let peakDb = -Infinity;
-    let count = 0;
-
-    for (let bin = startBin; bin <= endBin; bin += 1) {
-      const db = session.floatFrequencyData[bin];
-      if (!Number.isFinite(db)) continue;
-      powerSum += Math.pow(10, db / 10);
-      peakDb = Math.max(peakDb, db);
-      count += 1;
-    }
-
-    const averagePowerDb = count && powerSum > 0
-      ? 10 * Math.log10(powerSum / count)
-      : METER_FLOOR_DB;
-    const signalDb = Math.max(averagePowerDb, peakDb - 5);
-    const bandDb = Number(session.visualBandDb[index] || 0);
-    const adjustedDb = signalDb + bandDb * 2;
-    const adjustedPercent =
-      ((adjustedDb - METER_FLOOR_DB) / (METER_CEILING_DB - METER_FLOOR_DB)) * 100;
-
-    return spectrumInactive
-      ? 0
-      : Math.max(0, Math.min(100, adjustedPercent));
-  });
-
-  return targetLevels.map((target, index) => {
-    const previous = session.displayedLevels[index] || 0;
-    const response = target > previous ? 0.74 : 0.34;
-    let displayed = previous + (target - previous) * response;
-
-    if (target === 0 && displayed < 0.5) displayed = 0;
-    session.displayedLevels[index] = displayed;
-    return Math.round(displayed);
-  });
-}
-
-function startMeter(tabId, session) {
-  session.meterTimer = setInterval(() => {
-    if (sessions.get(tabId) !== session) return;
-
-    try {
-      if (Number(session.lastSettings?.proValidUntil) > 0 && Number(session.lastSettings.proValidUntil) <= Date.now() / 1000) {
-        applySettings(session, { ...session.lastSettings, pro: null, proValidUntil: 0 });
+  return meter.bands.map(({ windowIndex, start, end }) => {
+    let power = 0;
+    for (const channel of meter.channels) {
+      const data = channel[windowIndex].data;
+      for (let bin = start; bin < end; bin++) {
+        power += 10 ** (data[bin] / 10);
       }
-      chrome.runtime.sendMessage(
-        {
-          type: "ZAZ_EQ_LEVELS",
-          target: "background",
-          tabId,
-          levels: readBandLevels(session),
-        },
-        () => void chrome.runtime.lastError
-      );
-    } catch (error) {
-      // The background worker may be restarting between meter frames.
     }
-  }, METER_INTERVAL_MS);
+    // Two-sided FFT power (x2) averaged over two channels (/2), corrected
+    // for the mean squared gain of Web Audio's Blackman window.
+    const db = 10 * Math.log10(power / 0.3046);
+    return Math.max(0, Math.min(100, 100 * (db - METER_FLOOR_DB) / (METER_CEILING_DB - METER_FLOOR_DB)));
+  });
 }
+
+// Only analyse the tab being viewed, at the popup's display cadence.
+meterChannel.onmessage = ({ data }) => {
+  if (data?.type !== "sample") return;
+  const session = sessions.get(data.tabId);
+  if (!session || !powerEnabled || session.context.state !== "running") return;
+  session.meter ??= createMeter(session.context, session.limiter);
+  session.meter.lastRead = performance.now();
+  meterChannel.postMessage({
+    type: "levels", tabId: data.tabId, requestedAt: data.requestedAt,
+    levels: readBandLevels(session.meter),
+  });
+};
 
 async function stopSession(tabId) {
   const session = sessions.get(tabId);
   if (!session) return;
   sessions.delete(tabId);
-  clearInterval(session.meterTimer);
+  clearInterval(session.maintenanceTimer);
   session.stream.getTracks().forEach((track) => track.stop());
   await session.context.close().catch(() => {});
 }

@@ -132,17 +132,27 @@
     };
   }
 
+  function needsProcessing() {
+    return manager.enabled && (
+      manager.gain !== 1 ||
+      (["bass", "voice"].includes(manager.effectMode) && manager.effectAmount > 0) ||
+      manager.eqBands.some(band => band !== 0) ||
+      Object.values(manager.pro || {}).some(tool => tool?.enabled)
+    );
+  }
+
   function applySettings() {
+    const active = needsProcessing();
     const effectCurve = getEffectCurve(manager.effectMode, manager.effectAmount);
 
     manager.contexts.forEach((ctx) => {
       const nodes = manager.nodes.get(ctx);
       if (!nodes) return;
 
-      if (nodes.routedPower !== manager.enabled) {
+      if (nodes.routedPower !== active) {
         nativeDisconnect.call(nodes.input);
-        nativeConnect.call(nodes.input, manager.enabled ? nodes.effectBass : ctx.destination);
-        nodes.routedPower = manager.enabled;
+        nativeConnect.call(nodes.input, active ? nodes.effectBass : ctx.destination);
+        nodes.routedPower = active;
       }
       nodes.gain.gain.value = manager.gain;
       nodes.effectBass.gain.value = manager.effectMode === "bass"
@@ -179,6 +189,10 @@
       nodes.limiter.knee.setTargetAtTime(limiter.enabled ? 1.5 : 0, now, 0.015);
       nodes.limiter.ratio.setTargetAtTime(limiter.enabled ? 8 + limiterAmount * 12 : 1, now, 0.015);
     });
+    if (active !== mediaActive) {
+      mediaActive = active;
+      if (active) scanPlayingMedia();
+    }
   }
 
   const OriginalAudioContext = window.AudioContext || window.webkitAudioContext;
@@ -222,72 +236,67 @@
     }
   }
 
-  function processMediaElement(el) {
-    if (el.__zazProcessed) return;
-    el.__zazProcessed = true;
+  // Creating a MediaElementAudioSourceNode permanently takes over playback.
+  // Keep native playback until we have both a usable source and a running graph.
+  const connected = new WeakSet();
+  let mediaContext;
+  let mediaActive = false;
 
-    const setup = () => {
-      try {
-        if (el.__zazCtx || !OriginalAudioContext) return;
-
-        const ctx = new OriginalAudioContext();
-        const source = ctx.createMediaElementSource(el);
-        const chain = createProcessingChain(ctx);
-
-        source.connect(chain.input);
-
-        el.__zazCtx = ctx;
-        // The mixer can prepare a paused element before the page has a user gesture.
-        // Resume its processing context when playback is subsequently requested.
-        el.addEventListener("play", () => {
-          if (ctx.state === "suspended") ctx.resume().catch(() => {});
-        });
-        manager.nodes.set(ctx, chain);
-        manager.contexts.add(ctx);
-
-        applySettings();
-      } catch (e) {
-        // Ignore media that cannot be patched.
-      }
-    };
-
-    if (el.readyState >= 1) {
-      setup();
-    } else {
-      el.addEventListener("loadedmetadata", setup, { once: true });
+  function canRoute(el) {
+    if (el.paused || el.ended || !el.readyState || el.srcObject || !el.currentSrc) return false;
+    try {
+      const url = new URL(el.currentSrc);
+      return url.protocol === "data:" || el.crossOrigin != null ||
+        (location.origin !== "null" && url.origin === location.origin);
+    } catch {
+      return false;
     }
   }
 
-  function observeMedia() {
-    document.querySelectorAll("video, audio").forEach(processMediaElement);
-
-    const observer = new MutationObserver((mutations) => {
-      mutations.forEach((m) => {
-        m.addedNodes.forEach((node) => {
-          if (node.nodeName === "VIDEO" || node.nodeName === "AUDIO") {
-            processMediaElement(node);
-          }
-          if (node.querySelectorAll) {
-            node.querySelectorAll("video, audio").forEach(processMediaElement);
-          }
+  function processMediaElement(el) {
+    if (!mediaActive || !OriginalAudioContext || !canRoute(el)) return;
+    try {
+      if (!mediaContext) {
+        const ctx = new OriginalAudioContext();
+        const chain = createProcessingChain(ctx);
+        manager.nodes.set(ctx, chain);
+        manager.contexts.add(ctx);
+        mediaContext = ctx;
+        ctx.addEventListener("statechange", () => {
+          if (ctx.state === "running" && mediaActive) scanPlayingMedia();
         });
-      });
-    });
-
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-    });
+        applySettings();
+      }
+      if (mediaContext.state === "suspended") mediaContext.resume().catch(() => {});
+      if (mediaContext.state !== "running" || connected.has(el)) return;
+      const source = mediaContext.createMediaElementSource(el);
+      nativeConnect.call(source, manager.nodes.get(mediaContext).input);
+      connected.add(el);
+    } catch {
+      // The site may already own this element's Web Audio source.
+    }
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", observeMedia);
-  } else {
-    observeMedia();
+  function scanPlayingMedia() {
+    document.querySelectorAll("video, audio").forEach(processMediaElement);
+  }
+
+  // Capture non-bubbling media events, including dynamically inserted players.
+  for (const type of ["loadedmetadata", "play", "playing"]) {
+    document.addEventListener(type, event => {
+      const el = event.target;
+      if (el.nodeName !== "VIDEO" && el.nodeName !== "AUDIO") return;
+      if (connected.has(el) && mediaContext.state === "suspended") {
+        mediaContext.resume().catch(() => {});
+      } else {
+        processMediaElement(el);
+      }
+    }, true);
   }
 
   window.addEventListener("message", (e) => {
-    if (e.source === window && e.data?.type === "TVM_POWER") {
+    if (e.source !== window) return;
+    if (e.data?.type === "TVM_POWER") {
       if (manager.enabled !== (e.data.enabled !== false)) manager.powerRevision++;
       manager.enabled = e.data.enabled !== false;
       applySettings();
@@ -302,7 +311,7 @@
       applySettings();
     }
     if (e.data?.type === "ZAZ_VOLUME_UPDATE") {
-      manager.gain = e.data.volume / 100;
+      manager.gain = Number.isFinite(e.data.volume) ? e.data.volume / 100 : 1;
       manager.effectMode = e.data.effectMode;
       manager.effectAmount = e.data.effectAmount;
       manager.eqBands = Array.isArray(e.data.eqBands) && e.data.eqBands.length === 10

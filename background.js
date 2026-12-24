@@ -30,8 +30,6 @@ const SLEEP_FADE_DURATION_MS = 4000;
 
 let creatingOffscreenDocument = null;
 const tabTasks = new Map();
-const meterSubscribers = new Map();
-const latestMeterLevels = new Map();
 let entitlementCache = { checkedAt: 0, valid: false, expiresAt: 0, plan: null };
 
 function storageGet(keys) {
@@ -114,9 +112,11 @@ async function sanitizeSettings(settings = {}) {
   const proActive = await verifyStoredEntitlement();
   const eqBands = normalizeEqBands(settings.eqBands);
   const maxVolume = proActive ? 1500 : 500;
+  const volume = typeof settings.volume === "string" && settings.volume.trim()
+    ? Number(settings.volume) : settings.volume;
   return {
     ...settings,
-    volume: Math.max(0, Math.min(maxVolume, Number(settings.volume) || 0)),
+    volume: Number.isFinite(volume) ? Math.max(0, Math.min(maxVolume, volume)) : 100,
     eqBands: proActive
       ? eqBands
       : eqBands.map((band, index) => FREE_EQ_INDICES.has(index) ? band : 0),
@@ -129,6 +129,7 @@ async function sanitizeSettings(settings = {}) {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   if (changes.tvmEnabled) {
+    void refreshBadges();
     void chrome.runtime.sendMessage({ target: "offscreen", type: "TVM_POWER", enabled: changes.tvmEnabled.newValue !== false }).catch(() => {});
   }
   if (changes.tvmEnabled?.newValue === false) {
@@ -154,62 +155,15 @@ async function syncTrialAlarm() {
   }
 }
 chrome.runtime.onStartup.addListener(() => { void syncTrialAlarm(); });
-chrome.runtime.onInstalled.addListener(() => { void syncTrialAlarm(); });
+chrome.runtime.onInstalled.addListener(({ reason, previousVersion }) => {
+  void syncTrialAlarm();
+  const version = chrome.runtime.getManifest().version;
+  if (reason === "update" && previousVersion !== version) {
+    void storageSet({ tvmReleaseNotes: version });
+  }
+});
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === TRIAL_EXPIRY_ALARM) void syncTrialAlarm();
-});
-
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== "ZAZ_METER") return;
-
-  let subscribedTabId = null;
-
-  port.onMessage.addListener((message) => {
-    if (message?.type !== "ZAZ_METER_SUBSCRIBE" || !Number.isInteger(message.tabId)) return;
-
-    if (subscribedTabId !== null) {
-      meterSubscribers.get(subscribedTabId)?.delete(port);
-    }
-
-    subscribedTabId = message.tabId;
-    if (!meterSubscribers.has(subscribedTabId)) {
-      meterSubscribers.set(subscribedTabId, new Set());
-    }
-    meterSubscribers.get(subscribedTabId).add(port);
-  });
-
-  port.onDisconnect.addListener(() => {
-    if (subscribedTabId === null) return;
-    const subscribers = meterSubscribers.get(subscribedTabId);
-    subscribers?.delete(port);
-    if (subscribers?.size === 0) meterSubscribers.delete(subscribedTabId);
-  });
-});
-
-chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === "ZAZ_GET_EQ_LEVELS" && Number.isInteger(message.tabId)) {
-    return false;
-  }
-
-  if (message?.type !== "ZAZ_EQ_LEVELS" || message.target !== "background") return false;
-
-  latestMeterLevels.set(message.tabId, message);
-
-  meterSubscribers.get(message.tabId)?.forEach((port) => {
-    try {
-      port.postMessage(message);
-    } catch (error) {
-      // The popup may have closed between frames.
-    }
-  });
-
-  return false;
-});
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type !== "ZAZ_GET_EQ_LEVELS" || !Number.isInteger(message.tabId)) return false;
-  sendResponse(latestMeterLevels.get(message.tabId) || null);
-  return false;
 });
 
 async function ensureOffscreenDocument() {
@@ -393,6 +347,42 @@ async function savedSettingsForTab(tab) {
   return site ? { ...site, pro: site.proAudio } : null;
 }
 
+// Badges describe TVM's configured gain, not the instantaneous signal level.
+async function showVolumeBadge(tab, volume) {
+  if (!chrome.action || !tab?.id) return;
+  const tabId = tab.id;
+  const enabled = (await storageGet("tvmEnabled")).tvmEnabled !== false;
+  const value = Math.round(volume ?? 100);
+  // Chromium fits four characters. Keep the exact percentage in the tooltip.
+  const text = !enabled || value === 100 ? "" : value >= 1000 ? String(value) : value + "%";
+  const title = !enabled ? "Tab Volume Manager (off)" : "Tab Volume Manager · " + value + "%";
+  const color = value === 0 ? "#B62647" : value > 500 ? "#974300" : "#3450D4";
+  await Promise.allSettled([
+    chrome.action.setBadgeBackgroundColor({ tabId, color }),
+    chrome.action.setBadgeText({ tabId, text }),
+    chrome.action.setTitle({ tabId, title }),
+  ]);
+}
+
+function refreshBadge(tabId) {
+  return queueTabTask(tabId, async () => {
+    const tab = await chrome.tabs.get(tabId);
+    const saved = /^(https?|file):/.test(tab.url || "") && await savedSettingsForTab(tab);
+    const settings = saved ? await sanitizeSettings(saved) : null;
+    await showVolumeBadge(tab, settings?.volume);
+  }).catch(() => {}); // A tab may close while its settings are being read.
+}
+
+async function refreshBadges() {
+  if (!chrome.action) return;
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(tabs.map(tab => refreshBadge(tab.id)));
+}
+
+chrome.tabs.onUpdated?.addListener((tabId, changes) => {
+  if (changes.url) void refreshBadge(tabId);
+});
+
 async function applyPageAudioSettings(tabId, settings) {
   const publish = () => chrome.scripting.executeScript({
     target: { tabId }, world: "MAIN",
@@ -428,6 +418,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const saved = await savedSettingsForTab(tab);
     if (!saved) return { ok: true };
     const settings = await sanitizeSettings(saved);
+    await showVolumeBadge(tab, settings.volume);
     const captured = (await chrome.tabCapture.getCapturedTabs()).some(item => item.tabId === tabId && ["active", "pending"].includes(item.status));
     if (captured) {
       await ensureOffscreenDocument();
@@ -453,6 +444,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if ((await storageGet("tvmEnabled")).tvmEnabled === false) return { ok: true, bypassed: true };
     const settings = await sanitizeSettings(message.settings);
     const tab = await rememberTabSettings(message.tabId, settings);
+    await showVolumeBadge(tab, settings.volume);
     if (tab?.discarded) return { ok: true, pending: true };
     const preparePage = async () => {
       try {
@@ -528,8 +520,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabTasks.delete(tabId);
   void chrome.storage.session.remove(tabSettingsKey(tabId));
-  meterSubscribers.delete(tabId);
-  latestMeterLevels.delete(tabId);
   chrome.runtime.sendMessage({
     type: "ZAZ_OFFSCREEN_STOP",
     target: "offscreen",
@@ -539,6 +529,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // Revoke all running processing immediately, while preserving saved presets/settings.
 async function refreshAudioAccess() {
+  void refreshBadges();
   if (await verifyStoredEntitlement()) return;
   await chrome.runtime.sendMessage({ target: "offscreen", type: "TVM_REVOKE_PRO" }).catch(() => {});
   const tabs = await chrome.tabs.query({});

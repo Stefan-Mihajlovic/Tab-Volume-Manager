@@ -5,7 +5,7 @@ const vm = require("node:vm");
 
 function runtime() {
   const handlers = [];
-  const context = vm.createContext({ handlers, chrome: { storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } }, runtime: { sendMessage: async () => ({ enabled: true }), onMessage: { addListener(fn) { handlers.push(fn); } } } } });
+  const context = vm.createContext({ handlers, BroadcastChannel: class {}, chrome: { storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } }, runtime: { sendMessage: async () => ({ enabled: true }), onMessage: { addListener(fn) { handlers.push(fn); } } } } });
   vm.runInContext(fs.readFileSync(`${__dirname}/../stereo.js`, "utf8"), context);
   return context;
 }
@@ -85,15 +85,15 @@ test("Page audio contexts created after settings arrive restore stereo, and expi
   const context = vm.createContext({ window, AudioNode, document: { readyState: "loading", addEventListener() {} }, setTimeout(fn) { expiryHandler = fn; return 1; }, clearTimeout() {} });
   vm.runInContext(fs.readFileSync(`${__dirname}/../stereo.js`, "utf8"), context);
   vm.runInContext(fs.readFileSync(`${__dirname}/../content.js`, "utf8"), context);
-  messageHandler({ data: { type: "ZAZ_VOLUME_UPDATE", volume: 1500, eqBands: Array(10).fill(6), effectAmount: 0, proValidUntil: Date.now() / 1000 + 60, pro: { stereo: { enabled: true, swap: true } } } });
+  messageHandler({ source: window, data: { type: "ZAZ_VOLUME_UPDATE", volume: 1500, eqBands: Array(10).fill(6), effectAmount: 0, proValidUntil: Date.now() / 1000 + 60, pro: { stereo: { enabled: true, swap: true } } } });
   const audio = new window.AudioContext();
   const chain = window.__zazVolumeManager.nodes.get(audio);
   assert.deepEqual(Array.from(chain.stereo.matrix, (n) => n.gain.value), [0, 1, 1, 0]);
   assert.equal(chain.gain.gain.value, 15);
-  messageHandler({ data: { type: "TVM_REVOKE_PRO" } });
+  messageHandler({ source: window, data: { type: "TVM_REVOKE_PRO" } });
   assert.equal(chain.gain.gain.value, 5);
   assert.equal(chain.eqFilters[2].gain.value, 0);
-  messageHandler({ data: { type: "ZAZ_VOLUME_UPDATE", volume: 1500, eqBands: Array(10).fill(6), effectAmount: 0, proValidUntil: Date.now() / 1000 + 60, pro: { stereo: { enabled: true, swap: true } } } });
+  messageHandler({ source: window, data: { type: "ZAZ_VOLUME_UPDATE", volume: 1500, eqBands: Array(10).fill(6), effectAmount: 0, proValidUntil: Date.now() / 1000 + 60, pro: { stereo: { enabled: true, swap: true } } } });
   expiryHandler();
   assert.equal(chain.gain.gain.value, 5);
   assert.equal(chain.eqFilters[2].gain.value, 0);

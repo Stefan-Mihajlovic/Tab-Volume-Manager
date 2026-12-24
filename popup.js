@@ -82,9 +82,8 @@ const transferLicenseModal = document.getElementById("transferLicenseModal");
 const presetNameInput = document.getElementById("presetNameInput");
 const presetNameError = document.getElementById("presetNameError");
 const confirmSavePreset = document.getElementById("confirmSavePreset");
-const savePresetDescription = document.getElementById("savePresetDescription");
+const savePresetPreview = document.getElementById("savePresetPreview");
 const presetSlots = document.getElementById("presetSlots");
-const proStatusBadge = document.getElementById("proStatusBadge");
 const headerProBadge = document.getElementById("headerProBadge");
 const proMarketingContent = document.getElementById("proMarketingContent");
 const proToolsContent = document.getElementById("proToolsContent");
@@ -166,6 +165,7 @@ const TVM_LICENSE_META_KEY = "tvmProLicenseMeta";
 const PRO_PLANS = new Set(["monthly", "yearly", "lifetime"]);
 const STANDARD_MAX_VOLUME = 500;
 const LIFETIME_MAX_VOLUME = 1500;
+const VOLUME_TINT_START = 750;
 const EXTREME_VOLUME_THRESHOLD = 1000;
 const TVM_API_URL = "https://tvm-licensing-api-prod.optiflowzoffice.workers.dev";
 const TVM_PRO_URL = "https://stefanmihajlovic.com/tab-volume-manager/#pricing";
@@ -175,7 +175,7 @@ const TVM_LICENSE_PUBLIC_JWK = {
   y: "B9jdmU1uF6mSdkPwICYXfov8S5s3WeNQ_Y8susG6d9Y",
   crv: "P-256",
 };
-const meterPort = chrome.runtime.connect({ name: "ZAZ_METER" });
+const meterChannel = new BroadcastChannel("tvm-eq-meter");
 
 let activeHostname = null;
 let activeTabId = null;
@@ -238,34 +238,57 @@ function getMaxVolume() {
     : STANDARD_MAX_VOLUME;
 }
 
-function interpolateRgba(from, to, progress) {
-  const values = from.map((value, index) => value + (to[index] - value) * progress);
-  return `rgba(${Math.round(values[0])}, ${Math.round(values[1])}, ${Math.round(values[2])}, ${values[3].toFixed(3)})`;
+// The 18px thumb travels between points 9px in from each end.
+function trackPosition(level, max) {
+  const ratio = level / max;
+  return `calc(${ratio * 100}% + ${9 - 18 * ratio}px)`;
 }
 
-function updateVolumeDangerState(value = slider.value) {
-  const dangerProgress = getMaxVolume() === LIFETIME_MAX_VOLUME
-    ? Math.max(0, Math.min(1, (Number(value) - EXTREME_VOLUME_THRESHOLD) /
-      (LIFETIME_MAX_VOLUME - EXTREME_VOLUME_THRESHOLD)))
-    : 0;
-  const isExtreme = dangerProgress > 0;
-  slider.style.setProperty(
-    "--volumeTrackStart",
-    interpolateRgba([74, 107, 255, 1], [255, 129, 95, 1], dangerProgress)
-  );
-  slider.style.setProperty(
-    "--volumeTrackEnd",
-    interpolateRgba([74, 107, 255, 0.24], [255, 48, 79, 1], dangerProgress)
-  );
-  slider.style.setProperty(
-    "--volumeSliderThumb",
-    interpolateRgba([74, 107, 255, 1], [255, 64, 88, 1], dangerProgress)
-  );
-  slider.style.setProperty(
-    "--volumeSliderShadow",
-    interpolateRgba([74, 107, 255, 0.4], [255, 48, 79, 0.48], dangerProgress)
-  );
-  volumeBlock.classList.toggle("volumeDanger", isExtreme);
+// Give normal listening levels the same travel on both plans.
+const NORMAL_VOLUME_POSITION = 0.4;
+const NORMAL_SNAP_STEP = 25;
+function volumePosition(value, max) {
+  return value <= 100
+    ? NORMAL_VOLUME_POSITION * value / 100
+    : NORMAL_VOLUME_POSITION + (1 - NORMAL_VOLUME_POSITION) * (value - 100) / (max - 100);
+}
+
+function volumeAtPosition(ratio, max) {
+  return ratio <= NORMAL_VOLUME_POSITION
+    ? 100 * ratio / NORMAL_VOLUME_POSITION
+    : 100 + (max - 100) * (ratio - NORMAL_VOLUME_POSITION) / (1 - NORMAL_VOLUME_POSITION);
+}
+
+function updateVolumeDangerState(value) {
+  const max = Number(slider.max);
+  const isExtreme = value > EXTREME_VOLUME_THRESHOLD;
+  const position = level => trackPosition(volumePosition(level, max), 1);
+  slider.style.setProperty("--volumeFill", position(value));
+
+
+  // Reveal the warm colors only as playback gain approaches the warning range.
+  const stops = [
+    [0, [74, 107, 255]],
+    [VOLUME_TINT_START, [74, 107, 255]],
+    [875, [255, 156, 72]],
+    [EXTREME_VOLUME_THRESHOLD, [255, 66, 81]],
+    [LIFETIME_MAX_VOLUME, [240, 40, 67]],
+  ];
+  const colors = [];
+  for (let i = 1; i < stops.length; i++) {
+    const [start, from] = stops[i - 1];
+    const [end, to] = stops[i];
+    colors.push(`rgb(${from.join(" ")}) ${position(start)}`);
+    if (value <= end) {
+      const t = (value - start) / (end - start);
+      const rgb = from.map((channel, j) => Math.round(channel + (to[j] - channel) * t));
+      volumeBlock.style.setProperty("--volumeThumb", `rgb(${rgb.join(" ")})`);
+      break;
+    }
+  }
+  slider.style.setProperty("--volumeColors", colors.join(", "));
+  const tint = Math.max(0, Math.min(1, (value - VOLUME_TINT_START) / (EXTREME_VOLUME_THRESHOLD - VOLUME_TINT_START)));
+  volumeBlock.style.setProperty("--volumeTint", (tint * 100) + "%");
   volumeDangerWarning.classList.toggle("hidden", !isExtreme);
 }
 
@@ -273,8 +296,7 @@ function syncMuteButton(value = slider.value) {
   const numericValue = Number(value) || 0;
   if (numericValue > 0) volumeBeforeMute = numericValue;
   const muted = numericValue === 0;
-  muteVolumeBtn.querySelector("span").textContent = muted ? "Unmute" : "Mute";
-  muteVolumeBtn.querySelector("use").setAttribute("href", muted ? "#tvm-icon-volume" : "#tvm-icon-muted");
+  muteVolumeBtn.setAttribute("aria-label", muted ? "Unmute" : "Mute");
   muteVolumeBtn.setAttribute("aria-pressed", String(muted));
   muteVolumeBtn.classList.toggle("muted", muted);
 }
@@ -456,7 +478,7 @@ function showProWelcome(plan) {
 function applyProAccessState(active) {
   isProActive = Boolean(active);
   document.body.classList.toggle("proActive", isProActive);
-  document.body.classList.toggle("lifetimeLicense", isProActive);
+  document.body.classList.toggle("lifetimeLicense", isProActive && proPlan === "lifetime");
   headerProBadge.classList.toggle("hidden", !isProActive);
   proMarketingContent.classList.toggle("hidden", isProActive);
   proToolsContent.classList.toggle("hidden", !isProActive);
@@ -466,10 +488,6 @@ function applyProAccessState(active) {
   eqBands = normalizeEqBands(eqBands);
   syncEqualizerUI();
   updateSavedPresetSlots();
-  savePresetDescription.textContent = !isProActive
-    ? "Save the current six-band equalizer settings. Free includes one preset."
-    : "Save the current 10-band equalizer settings. Pro includes unlimited presets.";
-
   if (isProActive) refreshMixerTabs();
   if (!mixerSettingsModal.classList.contains("hidden") && selectedMixerRow) openMixerSettings(selectedMixerRow._mixer.tab, selectedMixerRow);
   if (Number.isInteger(activeTabId)) updateAudio(slider.value);
@@ -486,8 +504,8 @@ function setProUiActive(license, verifiedPlan, offline = false, expiresAt = 0) {
     ? `${proPlan.charAt(0).toUpperCase()}${proPlan.slice(1)}`
     : "Pro";
   const suffix = license?.lastFour ? ` •••• ${license.lastFour}` : "";
-  proLicenseSummary.textContent = `${planName} license${suffix} is active on this installation.`;
-  setProMessage(offline ? "Offline verification active. We will sync again when online." : "License verified.", true);
+  proLicenseSummary.textContent = `${planName} license${suffix}`;
+  setProMessage(offline ? "Offline verification active. We will sync again when online." : "", true);
   applyProAccessState(true);
 }
 
@@ -628,19 +646,19 @@ function renderTrial() {
   const expired = trialState.status === "expired" || cancelled;
   const remaining = Math.max(0, (trialState.expiresAt || 0) * 1000 - Date.now());
   const days = Math.ceil(remaining / 86400000);
-  document.getElementById("trialTitle").textContent = active ? "All yours. Try it out." : cancelled ? "Your trial is cancelled." : expired ? "Your trial has ended." : "Try every Pro tool.";
+  document.getElementById("trialTitle").textContent = active ? "Pro trial" : cancelled ? "Your trial is cancelled." : expired ? "Your trial has ended." : "Try TVM Pro";
   document.getElementById("trialBadge").textContent = active ? (days > 1 ? `${days} days left` : "Less than a day left") : expired ? "Free plan" : "7 days free";
   document.getElementById("trialDescription").textContent = active
     ? `Pro until ${new Date(trialState.expiresAt * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })}. No automatic charge.`
-    : expired ? "Your presets are safe. Keep Pro to use them all." : "No card. No automatic charge.";
+    : expired ? "Your presets are safe. Keep Pro to use them all." : "No card required. No automatic charge.";
   const progress = document.getElementById("trialProgress");
   progress.classList.toggle("hidden", !active);
   const percent = Math.max(0, Math.min(100, remaining / ((trialState.expiresAt - trialState.startedAt) * 1000) * 100)) || 0;
   progress.setAttribute("aria-valuenow", String(Math.round(percent)));
   progress.firstElementChild.style.width = `${percent}%`;
   startTrialButton.classList.toggle("hidden", active || expired);
-  trialUpgradeButton.classList.toggle("hidden", !active && !expired);
-  document.getElementById("trialActions").classList.toggle("hidden", !active && !expired);
+  trialUpgradeButton.classList.toggle("hidden", !active);
+  document.getElementById("trialActions").classList.toggle("hidden", !active);
   cancelTrialButton.classList.toggle("hidden", !active);
   headerProBadge.textContent = active ? "Trial" : "Pro";
 }
@@ -696,7 +714,7 @@ async function cancelTrial() {
     await storageSet({ [TVM_TRIAL_KEY]: result });
     applyTrial(result, null);
     await chrome.runtime.sendMessage({ type: "TVM_REFRESH_ACCESS" });
-    trialUpgradeButton.focus();
+    getProButton.focus();
   } catch (error) {
     message.textContent = error.message || "Could not cancel your trial. Please try again.";
   } finally {
@@ -725,7 +743,7 @@ async function startTrial() {
   } finally {
     trialBusy = false;
     startTrialButton.disabled = false;
-    startTrialButton.innerHTML = 'Start my 7-day trial <svg class="trialActionIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>';
+    startTrialButton.textContent = "Start free trial";
   }
 }
 
@@ -867,7 +885,7 @@ function applyTheme(theme) {
   document.documentElement.style.setProperty("--buttonColor", isLight ? "#e8ecf7" : "#20283a");
   document.documentElement.style.setProperty("--buttonDarker", isLight ? "#d9e0f0" : "#273146");
   document.documentElement.style.setProperty("--borderColor", isLight ? "rgba(73, 96, 162, 0.14)" : "rgba(155, 175, 255, 0.12)");
-  document.documentElement.style.setProperty("--shadowColor", isLight ? "rgba(44, 63, 138, 0.12)" : "rgba(0, 0, 0, 0.35)");
+  document.documentElement.style.setProperty("--shadowColor", isLight ? "rgba(32, 42, 68, 0.055)" : "rgba(0, 0, 0, 0.35)");
   document.documentElement.style.setProperty("--orbGlow", isLight ? "rgba(74, 107, 255, 0.28)" : "rgba(123, 149, 255, 0.56)");
   document.documentElement.style.setProperty("--orbRingOuter", isLight ? "rgba(74, 107, 255, 0.16)" : "rgba(168, 185, 255, 0.24)");
   document.documentElement.style.setProperty("--orbRingInner", isLight ? "rgba(74, 107, 255, 0.22)" : "rgba(220, 228, 255, 0.34)");
@@ -969,27 +987,59 @@ function setupTabs() {
     });
   });
 
-  chrome.storage.local.get(ACTIVE_TAB_KEY, (result) => {
-    setActiveTab(result[ACTIVE_TAB_KEY] || "volume", false);
+  const compact = document.getElementById("compactToggle");
+  const actions = document.querySelector(".headerActions");
+  const notes = document.getElementById("releaseNotes");
+  const version = chrome.runtime.getManifest().version;
+  let fullTab;
+
+  function setCompact(enabled) {
+    document.body.classList.toggle("compact", enabled);
+    compact.setAttribute("aria-pressed", String(enabled));
+    compact.title = enabled ? "Switch to full mode" : "Switch to compact mode";
+    compact.querySelector("span").textContent = enabled ? "Full mode" : "Compact mode";
+    compact.querySelector("path").setAttribute("d", enabled ? "M7 7h10q2 0 2 2v6q0 2-2 2H7q-2 0-2-2V9q0-2 2-2Z" : "M7 13h10a2 2 0 0 1 0 4H7a2 2 0 0 1 0-4Z");
+    document.querySelector(enabled ? ".viewBar" : "header").append(actions);
+    setActiveTab(enabled ? "volume" : fullTab, false);
+  }
+
+  compact.addEventListener("click", () => {
+    const enabled = !document.body.classList.contains("compact");
+    if (enabled) fullTab = document.querySelector(".tabNavigation").dataset.active;
+    setCompact(enabled);
+    void storageSet({ tvmCompact: enabled });
+  });
+
+  document.getElementById("newsVersion").textContent = version;
+  document.getElementById("openNews").addEventListener("click", () => {
+    notes.showModal();
+    notes.querySelector("dl").scrollTo({ top: 0, behavior: "instant" });
+  });
+  document.getElementById("closeNews").addEventListener("click", () => notes.close());
+  chrome.storage.local.get([ACTIVE_TAB_KEY, "tvmCompact", "tvmReleaseNotes"], (result) => {
+    fullTab = result[ACTIVE_TAB_KEY] || "volume";
+    setCompact(result.tvmCompact === true);
+    compact.disabled = false;
+    if (result.tvmReleaseNotes === version) {
+      notes.showModal();
+      void chrome.storage.local.remove("tvmReleaseNotes");
+    }
   });
 }
 
 function updatePresetStatus() {
-  presetStatus.textContent = loadedPresetName
-    ? `Preset "${loadedPresetName}"`
-    : "No preset loaded";
+  presetStatus.textContent = loadedPresetName || "Load preset";
+  loadPresetButton.title = loadedPresetName ? `Load preset (current: ${loadedPresetName})` : "Load preset";
+  loadPresetButton.setAttribute("aria-label", loadPresetButton.title);
 }
 
-function applyMeterLevels(message) {
-  if (message?.type !== "ZAZ_EQ_LEVELS" || message.tabId !== activeTabId) return;
-  if (!Array.isArray(message.levels) || message.levels.length !== EQ_FREQUENCIES.length) return;
-
-  lastMeterUpdateAt = Date.now();
-  message.levels.forEach((level, index) => {
-    meterTargets[index] = Math.max(0, Math.min(100, Number(level) || 0));
-  });
-  startMeters();
-}
+let lastMeterRequest = 0;
+meterChannel.onmessage = ({ data }) => {
+  if (data?.type !== "levels" || data.tabId !== activeTabId || data.requestedAt <= lastMeterUpdateAt) return;
+  if (!Array.isArray(data.levels) || data.levels.length !== meterTargets.length) return;
+  lastMeterUpdateAt = data.requestedAt;
+  data.levels.forEach((level, i) => { meterTargets[i] = level; });
+};
 
 function startMeters() {
   if (meterFrame || document.hidden || document.getElementById("equalizerPanel").classList.contains("hidden")) return;
@@ -1001,24 +1051,29 @@ function startMeters() {
 function renderMeters(time) {
   meterFrame = 0;
   if (document.hidden || document.getElementById("equalizerPanel").classList.contains("hidden")) return;
-  const stale = Date.now() - lastMeterUpdateAt > 500;
-  const elapsed = Math.min(64, time - meterFrameTime);
+  if (extensionEnabled && Number.isInteger(activeTabId) && time - lastMeterRequest >= 14) {
+    lastMeterRequest = time;
+    meterChannel.postMessage({ type: "sample", tabId: activeTabId, requestedAt: time });
+  }
+  const stale = time - lastMeterUpdateAt > 100;
+  const elapsed = Math.max(0, Math.min(64, time - meterFrameTime));
   meterFrameTime = time;
   let moving = false;
+  let changed = false;
   meterLevels.forEach((level, index) => {
     const target = stale ? 0 : meterTargets[index];
-    const blend = reducedMotion.matches ? 1 : 1 - Math.exp(-elapsed / (target > level ? 65 : 150));
+    const blend = reducedMotion.matches ? 1 : 1 - Math.exp(-elapsed / (target > level ? 10 : 65));
     const nextLevel = level + (target - level) * blend;
     meterLevels[index] = Math.abs(target - nextLevel) < 0.05 ? target : nextLevel;
     moving ||= meterLevels[index] > 0.05;
-    eqLevelMeters[index].style.height = `${meterLevels[index]}%`;
+    if (meterLevels[index] !== level) {
+      changed = true;
+      eqLevelMeters[index].style.height = `${meterLevels[index]}%`;
+    }
   });
 
-  drawSpectrum(moving);
-
-  if (moving || (!stale && meterTargets.some((level) => level > 0))) {
-    meterFrame = requestAnimationFrame(renderMeters);
-  }
+  if (changed) drawSpectrum(moving);
+  meterFrame = requestAnimationFrame(renderMeters);
 }
 
 function measureSpectrum() {
@@ -1039,6 +1094,7 @@ function measureSpectrum() {
   eqSpectrum.style.top = `${rails[0].bounds.top - bounds.top - board.clientTop}px`;
   eqSpectrum.style.height = `${height}px`;
   eqSpectrum.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  drawSpectrum(meterLevels.some(level => level > 0));
 }
 
 function drawSpectrum(moving) {
@@ -1090,22 +1146,32 @@ function openModal(modal) {
   modal.classList.remove("hidden");
 }
 
-function presetBandLabel() {
-  return isProActive ? "10-band EQ" : "6-band EQ";
+function presetPreview(bands) {
+  const gains = normalizeEqBands(bands).filter((_, i) => isProActive || FREE_EQ_INDICES.has(i));
+  const points = gains.map((gain, i) => `${2 + i * 50 / (gains.length - 1)},${14 - gain * 0.8}`).join(" ");
+  return `<svg class="presetPreview" viewBox="0 0 54 28" aria-hidden="true">
+    <path d="M2 14H52" stroke="currentColor" opacity=".25" stroke-dasharray="2 2"/>
+    <polygon points="2,26 ${points} 52,26" fill="currentColor" opacity=".09"/>
+    <polyline points="${points}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+  </svg>`;
 }
 
-function createPresetSlot(preset, sourceIndex, displayIndex) {
+function createPresetSlot(preset, sourceIndex) {
   const row = document.createElement("div");
   row.className = "presetSlotRow";
 
   const loadButton = document.createElement("button");
   loadButton.className = "presetSlot";
   loadButton.type = "button";
-  loadButton.innerHTML = `
-    <span class="presetSlotNumber">${displayIndex + 1}</span>
-    <span class="presetSlotCopy"><strong></strong><small>${presetBandLabel()} • Click to load</small></span>
-    <span class="presetSlotAction">Load</span>`;
-  loadButton.querySelector("strong").textContent = preset.name;
+  loadButton.innerHTML = presetPreview(preset.eqBands) + "<span></span>";
+  loadButton.querySelector("span").textContent = preset.name;
+  loadButton.title = preset.name;
+  loadButton.setAttribute("aria-label", `Load preset ${preset.name}`);
+  const current = presetMixerTarget ? presetMixerTarget._mixer.presetName : loadedPresetName;
+  if (current === preset.name) {
+    loadButton.setAttribute("aria-current", "true");
+    loadButton.insertAdjacentHTML("beforeend", '<svg class="actionIcon" aria-hidden="true"><use href="#tvm-icon-check"/></svg>');
+  }
   loadButton.addEventListener("click", () => {
     if (presetMixerTarget) {
       const row = presetMixerTarget;
@@ -1128,7 +1194,10 @@ function createPresetSlot(preset, sourceIndex, displayIndex) {
   deleteButton.className = "presetDelete";
   deleteButton.type = "button";
   deleteButton.setAttribute("aria-label", `Delete preset ${preset.name}`);
-  deleteButton.textContent = "×";
+  deleteButton.title = "Delete preset";
+  deleteButton.innerHTML = `<svg class="actionIcon" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M4 6h16M9 6V3h6v3M6 6l1 13q0 2 2 2h6q2 0 2-2l1-13M10 10v7m4-7v7"/>
+  </svg>`;
   deleteButton.addEventListener("click", async () => {
     savedEqPresets.splice(sourceIndex, 1);
     if (loadedPresetName === preset.name) clearLoadedPreset();
@@ -1147,24 +1216,17 @@ function updateSavedPresetSlots() {
     .map((preset, sourceIndex) => ({ preset, sourceIndex }))
     .filter(({ preset }) => isProActive || !preset.proOnly)
     .slice(0, Number.isFinite(presetLimit) ? presetLimit : undefined);
-  visiblePresets.forEach(({ preset, sourceIndex }, displayIndex) =>
-    presetSlots.appendChild(createPresetSlot(preset, sourceIndex, displayIndex))
+  visiblePresets.forEach(({ preset, sourceIndex }) =>
+    presetSlots.appendChild(createPresetSlot(preset, sourceIndex))
   );
 
-  if (visiblePresets.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "presetSlot emptyPresetSlot";
-    empty.innerHTML = `<span class="presetSlotNumber">1</span><span class="presetSlotCopy"><strong>Empty preset slot</strong><small>Save an EQ preset first</small></span>`;
-    presetSlots.appendChild(empty);
-  }
-
-  const shouldShowUpgradeSlot = !isProActive;
-  if (shouldShowUpgradeSlot) {
-    const locked = document.createElement("div");
-    locked.className = "presetSlot lockedPresetSlot";
-    locked.setAttribute("aria-disabled", "true");
-    locked.innerHTML = `<span class="presetSlotNumber">∞</span><span class="presetSlotCopy"><strong>${isProActive ? "Unlimited presets" : "More preset slots"}</strong><small>Unlimited with Pro</small></span><span class="presetSlotLock" aria-hidden="true">🔒</span>`;
-    presetSlots.appendChild(locked);
+  if (!visiblePresets.length || !isProActive) {
+    const note = document.createElement("p");
+    note.className = "presetNote";
+    note.textContent = visiblePresets.length
+      ? "Free includes one preset. Pro includes unlimited presets."
+      : "No saved presets yet. Use Save preset to keep your EQ settings here.";
+    presetSlots.appendChild(note);
   }
 }
 
@@ -1191,9 +1253,7 @@ function openPresetDialog(modal, row = null) {
   if (row) closeModal(mixerSettingsModal);
   if (modal === savePresetModal) {
     presetNameInput.value = (row ? row._mixer.presetName : loadedPresetName) || (!isProActive && savedEqPresets[0]?.name) || "";
-    savePresetDescription.textContent = row
-      ? "Save this tab’s equalizer settings to your presets."
-      : `Save the current ${isProActive ? "10" : "six"}-band equalizer settings.`;
+    savePresetPreview.innerHTML = presetPreview(row ? row._mixer.sound.eqBands : eqBands);
     presetNameError.textContent = "Enter a preset name.";
     presetNameError.classList.add("hidden");
     requestAnimationFrame(() => { presetNameInput.focus(); presetNameInput.select(); });
@@ -1336,14 +1396,39 @@ function formatSiteName(hostname) {
     .join(" ");
 }
 
-function updateVolumeProc() {
-  volumePC.value = slider.value;
-  updateVolumeDangerState(slider.value);
-  syncMuteButton(slider.value);
+let volumeFrame;
+
+function updateVolumeProc(animate = false) {
+  cancelAnimationFrame(volumeFrame);
+  const target = slider.valueAsNumber;
+  const start = Number(volumePC.value);
+  slider.setAttribute("aria-valuetext", target + "%");
+  syncMuteButton(target);
+
+  // Keep the actual gain at the target while the thumb and readout move.
+  const moving = animate && !reducedMotion.matches && start !== target;
+  const max = Number(slider.max);
+  const startPosition = volumePosition(start, max);
+  const endPosition = volumePosition(target, max);
+  const started = performance.now();
+  function draw(now) {
+    const t = moving ? Math.min(1, Math.max(0, now - started) / 260) : 1;
+    const position = endPosition + (startPosition - endPosition) * (1 - t) ** 3;
+    const value = t === 1 ? target : volumeAtPosition(position, max);
+    volumePC.value = Math.round(value);
+    // Keep the native range value in true percent for keyboard and screen readers.
+    slider.style.setProperty("--thumbOffset", `calc((100cqw - 18px) * ${position - target / max})`);
+    updateVolumeDangerState(value);
+    if (t < 1) volumeFrame = requestAnimationFrame(draw);
+  }
+  draw(started);
 }
 
-function updateEffectsIntensityProc() {
-  effectIntensityPC.value = effectSlider.value * 5;
+function updateEffectsIntensityProc(editing = false) {
+  const percent = Math.round(effectSlider.valueAsNumber * 5);
+  if (!editing) effectIntensityPC.value = percent;
+  effectSlider.setAttribute("aria-valuetext", percent + "%");
+  effectSlider.style.setProperty("--volumeFill", trackPosition(percent, 100));
 }
 
 function updateEqualizerLabels() {
@@ -1361,6 +1446,13 @@ function syncEqualizerUI() {
   updateEqualizerLabels();
 }
 
+function paintToolRange(input) {
+  const position = (input.valueAsNumber - Number(input.min)) / (input.max - input.min) * 100;
+  const origin = input === stereoBalance ? 50 : 0;
+  input.style.setProperty("--start", Math.min(origin, position) + "%");
+  input.style.setProperty("--end", Math.max(origin, position) + "%");
+}
+
 function syncProToolsUI() {
   syncStereoUI();
   const controls = [
@@ -1371,6 +1463,7 @@ function syncProToolsUI() {
   controls.forEach(([toggle, sliderControl, output, settings]) => {
     toggle.checked = settings.enabled;
     sliderControl.value = settings.strength;
+    paintToolRange(sliderControl);
     sliderControl.disabled = !settings.enabled;
     output.textContent = `${settings.strength}%`;
     toggle.closest(".proToolSection")?.classList.toggle("enabled", settings.enabled);
@@ -1382,6 +1475,8 @@ function syncStereoUI() {
   stereoToggle.checked = stereo.enabled;
   stereoBalance.value = stereo.balance;
   stereoWidth.value = stereo.width;
+  paintToolRange(stereoWidth);
+  paintToolRange(stereoBalance);
   stereoSwap.checked = stereo.swap;
   [stereoBalance, stereoWidth, stereoSwap, resetStereoButton].forEach((control) => {
     control.disabled = !isProActive || !stereo.enabled;
@@ -1424,6 +1519,7 @@ function bindProTool(toggle, strengthInput, valueOutput, settingName) {
   });
   strengthInput.addEventListener("input", () => {
     proAudioSettings[settingName].strength = Number(strengthInput.value);
+    paintToolRange(strengthInput);
     valueOutput.textContent = `${strengthInput.value}%`;
     persistProAudioSettings();
   });
@@ -1491,7 +1587,7 @@ function renderMixerSound() {
   });
   mixerEffectSlider.value = String(sound.effectAmount);
   mixerEffectSlider.disabled = sound.effectMode === "none";
-  mixerEffectValue.textContent = `${sound.effectAmount * 5}%`;
+  mixerEffectValue.textContent = `${Math.round(sound.effectAmount * 5)}%`;
   mixerEffectSlider.closest("label").classList.toggle("isInactive", sound.effectMode === "none");
   mixerEqGrid.querySelectorAll("input").forEach(input => {
     const value = sound.eqBands[Number(input.dataset.band)];
@@ -1723,7 +1819,7 @@ async function refreshMixerTabs() {
     if (!tabs.length) {
       const empty = document.createElement("p");
       empty.className = "mixerEmpty";
-      empty.textContent = "Your website tabs will appear here. You can adjust them before playback.";
+      empty.textContent = "Open a website, then refresh the mixer.";
       mixerTabList.appendChild(empty);
     }
     tabs.forEach((tab, index) => {
@@ -1983,7 +2079,7 @@ async function setupProTools() {
   mixerQuickEffects.querySelectorAll("button").forEach(button => {
     button.addEventListener("click", () => changeMixerSound(sound => { sound.effectMode = button.dataset.mode; }));
   });
-  mixerEffectSlider.addEventListener("input", () => changeMixerSound(sound => { sound.effectAmount = Number(mixerEffectSlider.value); }));
+  mixerEffectSlider.addEventListener("input", () => changeMixerSound(sound => { sound.effectAmount = readEffectAmount(mixerEffectSlider); }));
   document.getElementById("mixerSavePreset").addEventListener("click", () => openPresetDialog(savePresetModal, selectedMixerRow));
   document.getElementById("mixerLoadPreset").addEventListener("click", () => openPresetDialog(loadPresetModal, selectedMixerRow));
   document.getElementById("mixerResetEq").addEventListener("click", () => changeMixerSound(sound => { sound.eqBands = [...EQ_DEFAULTS]; }));
@@ -2003,7 +2099,7 @@ function savePreset(volume, mode, amount, bands = eqBands) {
     [activeHostname]: {
       volume: parseInt(volume, 10),
       effectMode: mode,
-      effectAmount: parseInt(amount, 10),
+      effectAmount: Number(amount),
       eqBands: normalizeEqBands(bands).map((band) => parseInt(band, 10)),
       eqPresetName: loadedPresetName,
       proAudio: normalizeProAudioSettings(proAudioSettings),
@@ -2077,7 +2173,6 @@ function initializeActiveTab() {
 chrome.tabs.query({ active: true, currentWindow: true }, async ([tab]) => {
   if (!tab?.url) return;
   activeTabId = tab.id;
-  meterPort.postMessage({ type: "ZAZ_METER_SUBSCRIBE", tabId: activeTabId });
 
   let hostname;
   try {
@@ -2090,10 +2185,11 @@ chrome.tabs.query({ active: true, currentWindow: true }, async ([tab]) => {
   }
   activeHostname = hostname;
 
-  if (tab.favIconUrl) {
+  if (tab.favIconUrl && !tab.url.startsWith("chrome-extension:")) {
     siteFavicon.src = tab.favIconUrl;
   }
-  siteName.textContent = formatSiteName(hostname);
+  siteName.textContent = tab.url.startsWith("chrome-extension:") ? "Current tab" : tab.title?.trim() || formatSiteName(hostname) || "Current tab";
+  siteName.title = siteName.textContent;
 
   const savedTab = (await chrome.storage.session.get(`tvmTabSettings:${tab.id}`))[`tvmTabSettings:${tab.id}`];
   chrome.storage.local.get([hostname], (result) => {
@@ -2134,20 +2230,6 @@ chrome.tabs.query({ active: true, currentWindow: true }, async ([tab]) => {
 });
 }
 
-meterPort.onMessage.addListener(applyMeterLevels);
-
-setInterval(() => {
-  if (!Number.isInteger(activeTabId) || Date.now() - lastMeterUpdateAt < 300) return;
-
-  chrome.runtime.sendMessage(
-    { type: "ZAZ_GET_EQ_LEVELS", tabId: activeTabId },
-    (message) => {
-      if (chrome.runtime.lastError || !message) return;
-      applyMeterLevels(message);
-    }
-  );
-}, 200);
-
 volumePC.addEventListener("input", (e) => {
   const value = Math.max(0, Math.min(getMaxVolume(), parseInt(e.target.value || "0", 10)));
   slider.value = value;
@@ -2158,11 +2240,44 @@ volumePC.addEventListener("input", (e) => {
 
 effectIntensityPC.addEventListener("input", (e) => {
   const normalized = Math.max(0, Math.min(100, parseInt(e.target.value || "0", 10)));
-  effectAmount = Math.round(normalized / 5);
+  effectAmount = normalized / 5;
   effectSlider.value = effectAmount;
   updateAudio(slider.value);
   savePreset(slider.value, effectMode, effectAmount);
-  updateEffectsIntensityProc();
+  updateEffectsIntensityProc(true);
+});
+effectIntensityPC.addEventListener("blur", () => updateEffectsIntensityProc());
+
+function seekVolume(event) {
+  const rect = slider.getBoundingClientRect();
+  const travel = rect.width - 18;
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - 9) / travel));
+  const max = Number(slider.max);
+  const value = volumeAtPosition(ratio, max);
+  const step = value < 100 ? NORMAL_SNAP_STEP : 100;
+  const nearest = Math.round(value / step) * step;
+  const snap = nearest > 0 && Math.abs(volumePosition(nearest, max) - ratio) * travel <= 2;
+  const next = snap ? nearest : Math.round(value);
+  if (next === slider.valueAsNumber) return;
+  slider.valueAsNumber = next;
+  slider.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+slider.addEventListener("pointerdown", event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  event.preventDefault();
+  slider.classList.add("pointerFocus");
+  slider.focus({ preventScroll: true });
+  slider.setPointerCapture(event.pointerId);
+  seekVolume(event);
+});
+function clearPointerFocus() {
+  slider.classList.remove("pointerFocus");
+}
+slider.addEventListener("blur", clearPointerFocus);
+slider.addEventListener("keydown", clearPointerFocus);
+slider.addEventListener("pointermove", event => {
+  if (slider.hasPointerCapture(event.pointerId)) seekVolume(event);
 });
 
 slider.addEventListener("input", (e) => {
@@ -2171,8 +2286,18 @@ slider.addEventListener("input", (e) => {
   savePreset(e.target.value, effectMode, effectAmount);
 });
 
-effectSlider.addEventListener("input", (e) => {
-  effectAmount = parseInt(e.target.value, 10);
+// Saved settings and the audio engine use 0–20. A step of 0.2 is 1%.
+function readEffectAmount(range) {
+  const percent = Math.round(range.valueAsNumber * 5);
+  const nearest = Math.round(percent / 10) * 10;
+  if (range.matches(":active") && Math.abs(percent - nearest) <= 1) {
+    range.valueAsNumber = nearest / 5;
+  }
+  return range.valueAsNumber;
+}
+
+effectSlider.addEventListener("input", () => {
+  effectAmount = readEffectAmount(effectSlider);
   updateAudio(slider.value);
   updateEffectsIntensityProc();
   savePreset(slider.value, effectMode, effectAmount);
@@ -2224,7 +2349,7 @@ muteVolumeBtn.addEventListener("click", () => {
     : 0;
   if (currentVolume > 0) volumeBeforeMute = currentVolume;
   slider.value = String(nextVolume);
-  updateVolumeProc();
+  updateVolumeProc(true);
   updateAudio(nextVolume);
   savePreset(nextVolume, effectMode, effectAmount);
 });
@@ -2262,7 +2387,7 @@ function reviewStore(extensionId, userAgent) {
 }
 const ratingStore = reviewStore(chrome.runtime.id, navigator.userAgent);
 const ratingLink = document.getElementById("rateExtension");
-ratingLink.textContent = `Rate the extension on ${ratingStore.name}`;
+ratingLink.title = `Rate the extension on ${ratingStore.name}`;
 ratingLink.href = ratingStore.url;
 
 const REVIEW_LINK_OPENED_KEY = "tvmReviewLinkOpened";
